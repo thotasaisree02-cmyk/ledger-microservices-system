@@ -1,0 +1,57 @@
+server:
+  port: 9090
+
+spring:
+  application:
+    name: ingestion-service
+  datasource:
+    url: jdbc:h2:mem:ingestiondb;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+        format_sql: false
+
+ledger-client:
+  base-url: http://localhost:9091
+  connect-timeout-ms: 2000
+  read-timeout-ms: 3000
+
+resilience4j:
+  thread-pool-bulkhead:
+    instances:
+      ledgerGateway:
+        coreThreadPoolSize: 5
+        maxThreadPoolSize: 10
+        queueCapacity: 20
+        keepAliveDuration: 20ms
+  timelimiter:
+    instances:
+      ledgerGateway:
+        timeoutDuration: 3s
+        cancelRunningFuture: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus,bulkheads,bulkheadevents,threadpoolbulkheadevents
+      base-path: /
+  endpoint:
+    health:
+      show-details: always
+  health:
+    bulkheads:
+      enabled: true
+  tracing:
+    sampling:
+      probability: 1.0
+
+logging:
+  level:
+    root: INFO
