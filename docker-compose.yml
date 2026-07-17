@@ -1,0 +1,31 @@
+services:
+  ledger-core-service:
+    build:
+      context: .
+      dockerfile: ledger-core-service/Dockerfile
+    ports:
+      - "9091:9091"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+  ingestion-service:
+    build:
+      context: .
+      dockerfile: ingestion-service/Dockerfile
+    ports:
+      - "9090:9090"
+    environment:
+      LEDGER_CLIENT_BASE_URL: http://ledger-core-service:9091
+    depends_on:
+      ledger-core-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9090/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
