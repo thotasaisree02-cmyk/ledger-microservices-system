@@ -1,5 +1,6 @@
 package dev.saisree.ledger.ingestion.application;
 
+import dev.saisree.ledger.ingestion.domain.ConflictingDuplicateException;
 import dev.saisree.ledger.ingestion.domain.DuplicateEventRaceException;
 import dev.saisree.ledger.ingestion.domain.IntakeRecord;
 import dev.saisree.ledger.ingestion.domain.LedgerUnavailableException;
@@ -36,7 +37,7 @@ public class EventIntakeService implements SubmitEventUseCase {
     public SubmitEventOutcome submit(SubmitEventCommand command) {
         Optional<IntakeRecord> existing = repository.findByOriginEventId(command.originEventId());
         if (existing.isPresent()) {
-            return retryOrAcknowledgeDuplicate(existing.get());
+            return retryOrAcknowledgeDuplicate(existing.get(), command);
         }
 
         IntakeRecord fresh = IntakeRecord.receive(command.originEventId(), command.accountRef(), command.movementType(),
@@ -47,14 +48,17 @@ public class EventIntakeService implements SubmitEventUseCase {
             persisted = repository.save(fresh);
         } catch (DuplicateEventRaceException raceLost) {
             IntakeRecord winner = repository.findByOriginEventId(command.originEventId()).orElseThrow(() -> raceLost);
-            return retryOrAcknowledgeDuplicate(winner);
+            return retryOrAcknowledgeDuplicate(winner, command);
         }
 
         meterRegistry.counter("intake.events.received").increment();
         return new SubmitEventOutcome(settle(persisted), false);
     }
 
-    private SubmitEventOutcome retryOrAcknowledgeDuplicate(IntakeRecord record) {
+    private SubmitEventOutcome retryOrAcknowledgeDuplicate(IntakeRecord record, SubmitEventCommand command) {
+        if (!matchesPayload(record, command)) {
+            throw new ConflictingDuplicateException(record.getOriginEventId());
+        }
         if (record.isSettled()) {
             meterRegistry.counter("intake.events.duplicate").increment();
             log.info("duplicate eventId={} accountRef={}", record.getOriginEventId(), record.getAccountRef());
@@ -65,16 +69,26 @@ public class EventIntakeService implements SubmitEventUseCase {
         return new SubmitEventOutcome(settle(record), true);
     }
 
+    private static boolean matchesPayload(IntakeRecord record, SubmitEventCommand command) {
+        return record.getAccountRef().equals(command.accountRef())
+                && record.getMovementType() == command.movementType()
+                && record.getAmount().compareTo(command.amount()) == 0
+                && record.getCurrencyCode().equals(command.currencyCode())
+                && record.getOccurredAt().equals(command.occurredAt());
+    }
+
     private IntakeRecord settle(IntakeRecord record) {
+        BigDecimal balanceAfter;
         try {
-            BigDecimal balanceAfter = ledgerGateway.postMovement(record);
-            record.markConfirmed(Instant.now());
-            IntakeRecord saved = repository.save(record);
-            meterRegistry.counter("intake.events.confirmed").increment();
-            log.info("confirmed eventId={} accountRef={} balanceAfter={}",
-                    record.getOriginEventId(), record.getAccountRef(), balanceAfter);
-            return saved;
+            balanceAfter = ledgerGateway.postMovement(record);
         } catch (LedgerUnavailableException unresolved) {
+            // A concurrent retry for this same eventId may have already confirmed it while this
+            // call was in flight; never let a failed retry downgrade an already-CONFIRMED record.
+            IntakeRecord latest = repository.findByOriginEventId(record.getOriginEventId()).orElse(record);
+            if (latest.isSettled()) {
+                log.info("eventId {} was confirmed concurrently; not downgrading to UNRESOLVED", record.getOriginEventId());
+                return latest;
+            }
             record.markUnresolved(unresolved.getMessage(), Instant.now());
             repository.save(record);
             meterRegistry.counter("intake.events.unresolved").increment();
@@ -82,5 +96,12 @@ public class EventIntakeService implements SubmitEventUseCase {
                     record.getOriginEventId(), record.getAccountRef(), unresolved.toString());
             throw unresolved;
         }
+
+        record.markConfirmed(Instant.now());
+        IntakeRecord saved = repository.save(record);
+        meterRegistry.counter("intake.events.confirmed").increment();
+        log.info("confirmed eventId={} accountRef={} balanceAfter={}",
+                record.getOriginEventId(), record.getAccountRef(), balanceAfter);
+        return saved;
     }
 }

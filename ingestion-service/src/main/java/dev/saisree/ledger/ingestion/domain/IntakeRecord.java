@@ -62,10 +62,14 @@ public final class IntakeRecord {
         this.unresolvedReason = null;
     }
 
+    private static final int MAX_UNRESOLVED_REASON_LENGTH = 1000;
+
     public void markUnresolved(String reason, Instant at) {
         this.status = IntakeStatus.UNRESOLVED;
         this.settledAt = at;
-        this.unresolvedReason = reason;
+        this.unresolvedReason = reason != null && reason.length() > MAX_UNRESOLVED_REASON_LENGTH
+                ? reason.substring(0, MAX_UNRESOLVED_REASON_LENGTH)
+                : reason;
     }
 
     public boolean isSettled() {

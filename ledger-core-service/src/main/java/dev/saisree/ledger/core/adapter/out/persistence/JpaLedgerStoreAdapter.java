@@ -6,8 +6,11 @@ import dev.saisree.ledger.core.domain.LedgerEntry;
 import dev.saisree.ledger.core.domain.port.outbound.LedgerStore;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -30,6 +33,26 @@ class JpaLedgerStoreAdapter implements LedgerStore {
     @Transactional(readOnly = true)
     public Optional<Ledger> findLedger(String ledgerId) {
         return ledgerRepository.findById(ledgerId).map(JpaLedgerStoreAdapter::toDomainLedger);
+    }
+
+    @Override
+    @Transactional
+    public Optional<Ledger> findLedgerForUpdate(String ledgerId) {
+        return ledgerRepository.findWithLockByLedgerId(ledgerId).map(JpaLedgerStoreAdapter::toDomainLedger);
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void createLedgerIfAbsent(String ledgerId, String currencyCode, Instant at) {
+        // Deliberately does not catch DataIntegrityViolationException here: once a flush fails,
+        // Hibernate marks this transaction rollback-only regardless of whether the exception is
+        // caught, so swallowing it here would still surface as UnexpectedRollbackException at
+        // commit. Letting it propagate rolls back this isolated transaction cleanly; the caller
+        // (running in its own, unaffected transaction) is what catches and ignores it.
+        if (ledgerRepository.existsById(ledgerId)) {
+            return;
+        }
+        ledgerRepository.saveAndFlush(new LedgerJpaRecord(ledgerId, BigDecimal.ZERO, currencyCode, at, at));
     }
 
     @Override

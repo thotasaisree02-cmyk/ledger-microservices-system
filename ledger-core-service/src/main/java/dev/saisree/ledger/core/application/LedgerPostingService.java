@@ -1,5 +1,7 @@
 package dev.saisree.ledger.core.application;
 
+import dev.saisree.ledger.core.domain.ConflictingDuplicateException;
+import dev.saisree.ledger.core.domain.CurrencyMismatchException;
 import dev.saisree.ledger.core.domain.DuplicateEntryException;
 import dev.saisree.ledger.core.domain.EntryConflictException;
 import dev.saisree.ledger.core.domain.Ledger;
@@ -11,7 +13,9 @@ import dev.saisree.ledger.core.domain.port.outbound.LedgerStore;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -31,15 +35,39 @@ public class LedgerPostingService implements PostLedgerEntryUseCase {
     }
 
     @Override
+    @Transactional
     public PostingOutcome post(PostEntryCommand command) {
         Optional<LedgerEntry> existing = store.findEntryByExternalEventId(command.externalEventId());
         if (existing.isPresent()) {
             log.info("eventId {} already posted, returning existing outcome", command.externalEventId());
-            return outcomeForExisting(command.ledgerId(), existing.get());
+            return outcomeForExisting(command, existing.get());
         }
 
-        Ledger ledger = store.findLedger(command.ledgerId())
-                .orElseGet(() -> Ledger.open(command.ledgerId(), command.currencyCode(), Instant.now()));
+        // Pessimistic write lock on the ledger row: concurrent posts against the same ledgerId
+        // serialize on this lock for the rest of the transaction, so the balance read below is
+        // never stale by the time it's written back - no lost updates, no retry loop needed.
+        // A lock can only be taken on a row that exists, so a brand-new ledgerId is created (if
+        // it isn't already there) in its own isolated transaction first - that keeps a lost
+        // creation race between two concurrent first-ever postings from poisoning this one.
+        Optional<Ledger> existingLedger = store.findLedgerForUpdate(command.ledgerId());
+        Ledger ledger;
+        if (existingLedger.isPresent()) {
+            ledger = existingLedger.get();
+        } else {
+            try {
+                store.createLedgerIfAbsent(command.ledgerId(), command.currencyCode(), Instant.now());
+            } catch (DataIntegrityViolationException raceLost) {
+                // a concurrent request created this ledger first in its own isolated transaction;
+                // that transaction rolled back cleanly on its own and never touched this one, so
+                // it's safe to just re-read the row it created below
+            }
+            ledger = store.findLedgerForUpdate(command.ledgerId())
+                    .orElseThrow(() -> new IllegalStateException("ledger " + command.ledgerId() + " must exist after createLedgerIfAbsent"));
+        }
+
+        if (!ledger.getCurrencyCode().equals(command.currencyCode())) {
+            throw new CurrencyMismatchException(command.ledgerId(), ledger.getCurrencyCode(), command.currencyCode());
+        }
 
         Instant postedAt = Instant.now();
         ledger.apply(command.type(), command.amount(), postedAt);
@@ -55,18 +83,28 @@ public class LedgerPostingService implements PostLedgerEntryUseCase {
         } catch (DuplicateEntryException raceLost) {
             LedgerEntry winner = store.findEntryByExternalEventId(command.externalEventId())
                     .orElseThrow(() -> raceLost);
-            return outcomeForExisting(command.ledgerId(), winner);
+            return outcomeForExisting(command, winner);
         }
     }
 
-    private PostingOutcome outcomeForExisting(String requestedLedgerId, LedgerEntry existing) {
-        if (!existing.getLedgerId().equals(requestedLedgerId)) {
-            throw new EntryConflictException(existing.getExternalEventId(), existing.getLedgerId(), requestedLedgerId);
+    private PostingOutcome outcomeForExisting(PostEntryCommand command, LedgerEntry existing) {
+        if (!existing.getLedgerId().equals(command.ledgerId())) {
+            throw new EntryConflictException(existing.getExternalEventId(), existing.getLedgerId(), command.ledgerId());
+        }
+        if (!isExactDuplicate(existing, command)) {
+            throw new ConflictingDuplicateException(existing.getExternalEventId());
         }
         meterRegistry.counter("ledger.entries.duplicate").increment();
-        BigDecimal currentBalance = store.findLedger(requestedLedgerId)
+        BigDecimal currentBalance = store.findLedger(command.ledgerId())
                 .map(Ledger::getBalance)
                 .orElse(BigDecimal.ZERO);
         return new PostingOutcome(existing, currentBalance, true);
+    }
+
+    private static boolean isExactDuplicate(LedgerEntry existing, PostEntryCommand command) {
+        return existing.getType() == command.type()
+                && existing.getAmount().compareTo(command.amount()) == 0
+                && existing.getCurrencyCode().equals(command.currencyCode())
+                && existing.getOccurredAt().equals(command.occurredAt());
     }
 }
