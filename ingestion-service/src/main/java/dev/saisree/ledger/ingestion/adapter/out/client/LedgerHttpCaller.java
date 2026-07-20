@@ -2,7 +2,9 @@ package dev.saisree.ledger.ingestion.adapter.out.client;
 
 import dev.saisree.ledger.ingestion.domain.IntakeRecord;
 import dev.saisree.ledger.ingestion.domain.LedgerAccountNotFoundException;
+import dev.saisree.ledger.ingestion.domain.LedgerConflictException;
 import dev.saisree.ledger.ingestion.domain.LedgerUnavailableException;
+import dev.saisree.ledger.ingestion.domain.LedgerValidationException;
 import dev.saisree.ledger.ingestion.domain.port.inbound.LedgerBalanceSnapshot;
 import io.github.resilience4j.bulkhead.annotation.Bulkhead;
 import io.github.resilience4j.timelimiter.annotation.TimeLimiter;
@@ -54,8 +56,17 @@ class LedgerHttpCaller {
                         .retrieve()
                         .body(LedgerPostResponsePayload.class);
                 return response.balance();
+            } catch (HttpClientErrorException.Conflict conflict) {
+                throw new LedgerConflictException(messageFrom(conflict));
+            } catch (HttpClientErrorException.BadRequest badRequest) {
+                throw new LedgerValidationException(messageFrom(badRequest));
             }
         });
+    }
+
+    private static String messageFrom(HttpClientErrorException ex) {
+        String body = ex.getResponseBodyAsString();
+        return (body == null || body.isBlank()) ? ex.getMessage() : body;
     }
 
     @SuppressWarnings("unused")
@@ -95,6 +106,18 @@ class LedgerHttpCaller {
     static RuntimeException translate(Throwable t) {
         if (t instanceof LedgerAccountNotFoundException notFound) {
             return notFound;
+        }
+        if (t instanceof LedgerConflictException conflict) {
+            return conflict;
+        }
+        if (t instanceof LedgerValidationException invalid) {
+            return invalid;
+        }
+        // already translated by a previous call on this same failure (e.g. the bulkhead fallback
+        // translating it before it comes back around through ExecutionException) - pass it through
+        // as-is instead of re-wrapping and compounding the message on every hop
+        if (t instanceof LedgerUnavailableException unavailable) {
+            return unavailable;
         }
         return new LedgerUnavailableException("ledger-core-service is unavailable: " + t.getMessage(), t);
     }

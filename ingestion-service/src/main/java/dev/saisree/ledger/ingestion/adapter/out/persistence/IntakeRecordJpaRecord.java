@@ -62,7 +62,7 @@ class IntakeRecordJpaRecord {
     @Column(name = "settled_at")
     private Instant settledAt;
 
-    @Column(name = "unresolved_reason")
+    @Column(name = "unresolved_reason", length = 1000)
     private String unresolvedReason;
 
     protected IntakeRecordJpaRecord() {
